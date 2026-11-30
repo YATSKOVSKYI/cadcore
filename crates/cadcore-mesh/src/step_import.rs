@@ -266,6 +266,26 @@ impl Doc {
             .map(|(_, a)| a.as_slice())
     }
 
+    /// As [`Doc::part`], without the leading `name` attribute a simple
+    /// instance carries. The parts of a complex instance have none — the name
+    /// lives in its `REPRESENTATION_ITEM` — so the B-spline readers count their
+    /// attributes from the degree in both forms. A simple
+    /// `B_SPLINE_CURVE_WITH_KNOTS('',3,(..),..)`, which is how cadcore and most
+    /// writers emit a non-rational spline, used to be read with the name as its
+    /// degree and dropped, so every edge on it became a straight chord between
+    /// its vertices.
+    fn unnamed_part(&self, id: u32, name: &str) -> Option<&[String]> {
+        let e = self.ents.get(&id)?;
+        if e.name == name {
+            let named = e.args.first().is_some_and(|a| {
+                let a = a.trim();
+                a.starts_with('\'') || a == "$"
+            });
+            return Some(if named { &e.args[1..] } else { &e.args });
+        }
+        self.part(id, name)
+    }
+
     fn has(&self, id: u32, name: &str) -> bool {
         self.part(id, name).is_some()
     }
@@ -1154,7 +1174,10 @@ impl<'a> Builder<'a> {
     }
 
     fn bspline_curve(&self, id: u32) -> Option<BSpline> {
-        let base = self.doc.part(id, "B_SPLINE_CURVE").or_else(|| self.doc.part(id, "B_SPLINE_CURVE_WITH_KNOTS"))?;
+        let base = self
+            .doc
+            .part(id, "B_SPLINE_CURVE")
+            .or_else(|| self.doc.unnamed_part(id, "B_SPLINE_CURVE_WITH_KNOTS"))?;
         let degree = as_f64(base.first()?)? as usize;
         let ctrl: Vec<Point3> = as_ref_list(base.get(1)?)
             .iter()
@@ -1165,7 +1188,7 @@ impl<'a> Builder<'a> {
         }
         // In a complex instance the knots live in the WITH_KNOTS part, which
         // then carries only the knot data.
-        let kargs = self.doc.part(id, "B_SPLINE_CURVE_WITH_KNOTS")?;
+        let kargs = self.doc.unnamed_part(id, "B_SPLINE_CURVE_WITH_KNOTS")?;
         let (mult_s, knot_s) = if kargs.len() >= 6 {
             (kargs.get(5)?, kargs.get(6)?)
         } else {
@@ -1200,7 +1223,7 @@ impl<'a> Builder<'a> {
         let base = self
             .doc
             .part(id, "B_SPLINE_SURFACE")
-            .or_else(|| self.doc.part(id, "B_SPLINE_SURFACE_WITH_KNOTS"))?;
+            .or_else(|| self.doc.unnamed_part(id, "B_SPLINE_SURFACE_WITH_KNOTS"))?;
         let du = as_f64(base.first()?)? as usize;
         let dv = as_f64(base.get(1)?)? as usize;
         // Control net: a list of lists of point refs.
@@ -1220,7 +1243,7 @@ impl<'a> Builder<'a> {
         if ctrl.len() < du + 1 || ctrl[0].len() < dv + 1 {
             return None;
         }
-        let ka = self.doc.part(id, "B_SPLINE_SURFACE_WITH_KNOTS")?;
+        let ka = self.doc.unnamed_part(id, "B_SPLINE_SURFACE_WITH_KNOTS")?;
         // Simple form: args 0..6 are degrees, net, form, flags; knots start at 7.
         let off = if ka.len() >= 12 { 7 } else { 0 };
         let mu = as_usize_list(ka.get(off)?);
@@ -2727,6 +2750,8 @@ fn mesh_contours(
         }
     }
 
+    delaunay_flip(&uv, &mut tris, &boundary);
+
     if surf.is_curved() {
         refine(surf, &mut uv, &mut pos, &mut tris, &mut boundary, mu, mv, opts);
     }
@@ -2781,51 +2806,75 @@ fn refine(
     opts: &ImportOptions,
 ) {
     let key = |a: usize, b: usize| (a.min(b), a.max(b));
+    // How far the straight chord through `pts` (their average) is from the
+    // surface at the matching parameter.
+    let probe = |uv: &Vec<[f64; 2]>, pos: &Vec<Point3>, pts: &[usize]| -> f64 {
+        let w = 1.0 / pts.len() as f64;
+        let mut p = [0.0, 0.0];
+        let mut q = Vec3::ZERO;
+        for &i in pts {
+            p[0] += uv[i][0] * w;
+            p[1] += uv[i][1] * w;
+            q += (pos[i] - Point3::ORIGIN) * w;
+        }
+        (surf.eval(p[0] / mu, p[1] / mv) - (Point3::ORIGIN + q)).length()
+    };
 
-    for _ in 0..6 {
-        // How far a triangle strays from the surface it stands for, measured at
-        // its centroid and at the middle of each side.
-        let sag = |uv: &Vec<[f64; 2]>, pos: &Vec<Point3>, t: &[usize; 3]| -> f64 {
-            let mut worst: f64 = 0.0;
-            let probe = |a: usize, b: usize, c: usize, w: f64| {
-                let p = [
-                    (uv[a][0] + uv[b][0] + uv[c][0]) * w,
-                    (uv[a][1] + uv[b][1] + uv[c][1]) * w,
-                ];
-                let q = Point3::new(
-                    (pos[a].x + pos[b].x + pos[c].x) * w,
-                    (pos[a].y + pos[b].y + pos[c].y) * w,
-                    (pos[a].z + pos[b].z + pos[c].z) * w,
-                );
-                (surf.eval(p[0] / mu, p[1] / mv) - q).length()
-            };
-            worst = worst.max(probe(t[0], t[1], t[2], 1.0 / 3.0));
+    for _ in 0..32 {
+        // An interior side is split when its own middle is off the surface —
+        // a cylinder bends round its axis only, so its sides along the axis
+        // stay whole and the mesh refines where the surface actually curves.
+        // A triangle whose sides are all straight enough but whose middle is
+        // not gives up its longest splittable side.
+        //
+        // Boundary sides are never probed: their chord is the shared edge
+        // polyline, already within tolerance of its curve, and no split here
+        // may change it. (Probing them — and, before, probing a point half a
+        // side *beyond* the triangle instead of the side's middle — kept the
+        // triangles along every rim "too far off" however small they got, so
+        // refinement spent the whole triangle budget there and left the
+        // interior coarse: the finer the tolerance, the coarser the result.)
+        let mut marked: HashSet<(usize, usize)> = HashSet::new();
+        let mut tested: HashMap<(usize, usize), bool> = HashMap::new();
+        let mut centre: Vec<bool> = vec![false; tris.len()];
+        for (i, t) in tris.iter().enumerate() {
+            let mut any = false;
             for e in 0..3 {
-                let (a, b) = (t[e], t[(e + 1) % 3]);
-                worst = worst.max(probe(a, b, b, 0.5));
+                let k = key(t[e], t[(e + 1) % 3]);
+                if boundary.contains(&k) {
+                    continue;
+                }
+                let off = *tested
+                    .entry(k)
+                    .or_insert_with(|| probe(uv, pos, &[k.0, k.1]) > opts.chord_tol);
+                if off {
+                    marked.insert(k);
+                    any = true;
+                }
             }
-            worst
-        };
-
-        let need: Vec<bool> = tris.iter().map(|t| sag(uv, pos, t) > opts.chord_tol).collect();
-        if !need.iter().any(|&x| x) || tris.len() * 4 > opts.max_triangles_per_face {
+            if any || probe(uv, pos, &[t[0], t[1], t[2]]) <= opts.chord_tol {
+                continue;
+            }
+            let longest = (0..3)
+                .map(|e| key(t[e], t[(e + 1) % 3]))
+                .filter(|k| !boundary.contains(k))
+                .max_by(|a, b| {
+                    let la = (pos[a.0] - pos[a.1]).length();
+                    let lb = (pos[b.0] - pos[b.1]).length();
+                    la.partial_cmp(&lb).unwrap_or(std::cmp::Ordering::Equal)
+                });
+            match longest {
+                Some(k) => {
+                    marked.insert(k);
+                }
+                None => centre[i] = true,
+            }
+        }
+        if marked.is_empty() && !centre.iter().any(|&c| c) {
             return;
         }
 
-        // Marking is per edge, so neighbours cannot disagree.
-        let mut marked: HashSet<(usize, usize)> = HashSet::new();
-        for (i, t) in tris.iter().enumerate() {
-            if !need[i] {
-                continue;
-            }
-            for e in 0..3 {
-                let k = key(t[e], t[(e + 1) % 3]);
-                if !boundary.contains(&k) {
-                    marked.insert(k);
-                }
-            }
-        }
-
+        let n_uv = uv.len();
         let mut mid: HashMap<(usize, usize), usize> = HashMap::new();
         let mut split = |uv: &mut Vec<[f64; 2]>, pos: &mut Vec<Point3>, a: usize, b: usize| -> usize {
             *mid.entry(key(a, b)).or_insert_with(|| {
@@ -2872,7 +2921,7 @@ fn refine(
                     out.push([v[0], m0, v[2]]);
                     out.push([m0, v[1], v[2]]);
                 }
-                _ if need[i] => {
+                _ if centre[i] => {
                     // Hemmed in by shared edges: the centroid is the only point
                     // this face may add on its own.
                     let p = [
@@ -2890,7 +2939,96 @@ fn refine(
                 _ => out.push(*t),
             }
         }
+        if out.len() > opts.max_triangles_per_face {
+            // Over budget: keep the last mesh that fitted.
+            uv.truncate(n_uv);
+            pos.truncate(n_uv);
+            return;
+        }
         *tris = out;
+        // Splitting leaves the long sides of the original splinters in place;
+        // flipping restores well-shaped triangles, so the next pass refines
+        // where the surface bends rather than along the same blades again.
+        delaunay_flip(uv, tris, boundary);
+    }
+}
+
+/// Flip interior edges until every pair of triangles is locally Delaunay in
+/// the (metric-scaled) parameter plane. Contour edges never move.
+///
+/// Ear clipping along a straight run of the outline — a cylinder's rim at
+/// constant `v`, a cap's chord — happily bites off three collinear points: a
+/// triangle of zero area whose long side runs along the boundary *inside* the
+/// face. Refinement then splits that side at its midpoint, which lands on the
+/// boundary vertex in between, and the face folds over itself there: two
+/// triangles run along one edge the same way, the area comes out too large and
+/// the repair passes, trying to make sense of it, turned whole patches inside
+/// out. The angle opposite the long side of such a sliver is π, so it is the
+/// first edge the Delaunay test flips.
+fn delaunay_flip(pts: &[[f64; 2]], tris: &mut [[usize; 3]], fixed: &HashSet<(usize, usize)>) {
+    let key = |a: usize, b: usize| (a.min(b), a.max(b));
+    // Edge → the triangles using it, as (triangle, position of the edge).
+    let mut edges: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::new();
+    for (ti, t) in tris.iter().enumerate() {
+        for e in 0..3 {
+            edges.entry(key(t[e], t[(e + 1) % 3])).or_default().push((ti, e));
+        }
+    }
+    let angle = |o: [f64; 2], a: [f64; 2], b: [f64; 2]| -> f64 {
+        let u = [a[0] - o[0], a[1] - o[1]];
+        let v = [b[0] - o[0], b[1] - o[1]];
+        (u[0] * v[1] - u[1] * v[0]).abs().atan2(u[0] * v[0] + u[1] * v[1])
+    };
+    let mut stack: Vec<(usize, usize)> = edges.keys().copied().filter(|k| !fixed.contains(k)).collect();
+    stack.sort_unstable();
+    let mut budget = 50 * tris.len() + 100;
+    while let Some(k) = stack.pop() {
+        if budget == 0 {
+            break;
+        }
+        budget -= 1;
+        let users = match edges.get(&k) {
+            Some(u) if u.len() == 2 => u.clone(),
+            _ => continue,
+        };
+        let (t0, e0) = users[0];
+        let (t1, e1) = users[1];
+        // Triangle t0 = (a, b, c) with the edge a→b; t1 runs b→a with apex d.
+        let (a, b, c) = (tris[t0][e0], tris[t0][(e0 + 1) % 3], tris[t0][(e0 + 2) % 3]);
+        let d = tris[t1][(e1 + 2) % 3];
+        if tris[t1][e1] != b || tris[t1][(e1 + 1) % 3] != a || c == d {
+            continue; // the two disagree about the edge's direction: leave it
+        }
+        let (pa, pb, pc, pd) = (pts[a], pts[b], pts[c], pts[d]);
+        if angle(pc, pa, pb) + angle(pd, pb, pa) <= PI + 1e-12 {
+            continue;
+        }
+        // The new triangles (c, a, d) and (d, b, c) must both be proper and the
+        // new edge must not exist yet (a bridged hole repeats vertices).
+        let span = (pc[0] - pd[0]).hypot(pc[1] - pd[1]);
+        let eps = 1e-14 * span * span;
+        if cross2(pc, pa, pd) <= eps || cross2(pd, pb, pc) <= eps || edges.contains_key(&key(c, d)) {
+            continue;
+        }
+        tris[t0] = [c, a, d];
+        tris[t1] = [d, b, c];
+        edges.remove(&k);
+        // Re-index the four outer edges and the new diagonal.
+        for kk in [key(a, c), key(c, b), key(b, d), key(d, a)] {
+            if let Some(list) = edges.get_mut(&kk) {
+                list.retain(|&(x, _)| x != t0 && x != t1);
+            }
+        }
+        for (ti, t) in [(t0, tris[t0]), (t1, tris[t1])] {
+            for e in 0..3 {
+                edges.entry(key(t[e], t[(e + 1) % 3])).or_default().push((ti, e));
+            }
+        }
+        for kk in [key(a, c), key(c, b), key(b, d), key(d, a)] {
+            if !fixed.contains(&kk) {
+                stack.push(kk);
+            }
+        }
     }
 }
 
@@ -2911,12 +3049,310 @@ fn area_of(pts: &[[f64; 2]], idx: &[usize]) -> f64 {
     s * 0.5
 }
 
+/// Constrained Delaunay triangulation of the region an outline and its holes
+/// bound: every point is inserted (Bowyer–Watson), the loop edges are then
+/// recovered by flipping the edges they cross, and the triangles between the
+/// loops are kept by parity.
+///
+/// This is the primary triangulator. Ear clipping needs every hole bridged
+/// into the outline first, and on the side face of a filament that ten other
+/// filaments pass through — a strip a millimetre wide and fourteen long with a
+/// row of crossing windows — the bridges end up running along one another and
+/// along the rim, and the ring left over has no ear and no diagonal. A
+/// triangulation that never builds the ring has nothing to get stuck on.
+///
+/// Returns triangles counter-clockwise in `pts`. Fails (and the caller falls
+/// back to ear clipping) when the loops cross each other, a loop runs through
+/// a vertex of another, or the triangles do not tile the region's area.
+fn cdt(pts: &[[f64; 2]], outer: &[usize], holes: &[Vec<usize>]) -> Result<Vec<[usize; 3]>, String> {
+    let loops: Vec<&[usize]> = std::iter::once(outer).chain(holes.iter().map(|h| h.as_slice())).collect();
+
+    // Coincident points (a loop touching another) are one vertex here.
+    let mut verts: Vec<usize> = Vec::new();
+    let mut local_of: HashMap<usize, u32> = HashMap::new();
+    let mut by_pos: HashMap<(u64, u64), u32> = HashMap::new();
+    for lp in &loops {
+        for &i in lp.iter() {
+            let k = (pts[i][0].to_bits(), pts[i][1].to_bits());
+            let l = *by_pos.entry(k).or_insert_with(|| {
+                verts.push(i);
+                (verts.len() - 1) as u32
+            });
+            local_of.insert(i, l);
+        }
+    }
+    let nv = verts.len();
+    if nv < 3 {
+        return Err("outline has fewer than three distinct points".into());
+    }
+
+    // Local coordinates in a unit box, plus a super-triangle far outside it.
+    let mut lo = [f64::INFINITY; 2];
+    let mut hi = [f64::NEG_INFINITY; 2];
+    for &i in &verts {
+        for k in 0..2 {
+            lo[k] = lo[k].min(pts[i][k]);
+            hi[k] = hi[k].max(pts[i][k]);
+        }
+    }
+    let scale = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(1e-300);
+    let mut p: Vec<[f64; 2]> = verts
+        .iter()
+        .map(|&i| [(pts[i][0] - lo[0]) / scale, (pts[i][1] - lo[1]) / scale])
+        .collect();
+    p.push([-100.0, -100.0]);
+    p.push([100.0, -100.0]);
+    p.push([0.0, 100.0]);
+    let (s0, s1, s2) = (nv as u32, nv as u32 + 1, nv as u32 + 2);
+
+    let orient = |p: &[[f64; 2]], a: u32, b: u32, c: u32| cross2(p[a as usize], p[b as usize], p[c as usize]);
+    // > 0 when d lies inside the circle through the counter-clockwise a, b, c.
+    let incircle = |p: &[[f64; 2]], a: u32, b: u32, c: u32, d: u32| -> f64 {
+        let (pa, pb, pc, pd) = (p[a as usize], p[b as usize], p[c as usize], p[d as usize]);
+        let (adx, ady) = (pa[0] - pd[0], pa[1] - pd[1]);
+        let (bdx, bdy) = (pb[0] - pd[0], pb[1] - pd[1]);
+        let (cdx, cdy) = (pc[0] - pd[0], pc[1] - pd[1]);
+        let ad = adx * adx + ady * ady;
+        let bd = bdx * bdx + bdy * bdy;
+        let cd = cdx * cdx + cdy * cdy;
+        adx * (bdy * cd - bd * cdy) - ady * (bdx * cd - bd * cdx) + ad * (bdx * cdy - bdy * cdx)
+    };
+
+    // Triangles, counter-clockwise; each directed edge belongs to one of them.
+    let mut tris: Vec<[u32; 3]> = Vec::new();
+    let mut alive: Vec<bool> = Vec::new();
+    let mut edge: HashMap<(u32, u32), usize> = HashMap::new();
+    let add = |tris: &mut Vec<[u32; 3]>, alive: &mut Vec<bool>, edge: &mut HashMap<(u32, u32), usize>, t: [u32; 3]| {
+        let id = tris.len();
+        tris.push(t);
+        alive.push(true);
+        for e in 0..3 {
+            edge.insert((t[e], t[(e + 1) % 3]), id);
+        }
+        id
+    };
+    let kill = |tris: &[[u32; 3]], alive: &mut Vec<bool>, edge: &mut HashMap<(u32, u32), usize>, id: usize| {
+        alive[id] = false;
+        let t = tris[id];
+        for e in 0..3 {
+            if edge.get(&(t[e], t[(e + 1) % 3])) == Some(&id) {
+                edge.remove(&(t[e], t[(e + 1) % 3]));
+            }
+        }
+    };
+    add(&mut tris, &mut alive, &mut edge, [s0, s1, s2]);
+
+    // Insert in loop order: consecutive points are close, so the walk from
+    // the last triangle made is short.
+    let mut last = 0usize;
+    for v in 0..nv as u32 {
+        // Locate by walking towards the point.
+        let mut t = if alive[last] { last } else { alive.iter().rposition(|&a| a).unwrap() };
+        let mut steps = 0usize;
+        'walk: loop {
+            steps += 1;
+            if steps > 4 * tris.len() + 16 {
+                // A walk that cycles on a degenerate configuration: scan.
+                t = (0..tris.len())
+                    .find(|&i| alive[i] && (0..3).all(|e| orient(&p, tris[i][e], tris[i][(e + 1) % 3], v) >= 0.0))
+                    .ok_or("point location failed")?;
+                break;
+            }
+            let tr = tris[t];
+            for e in 0..3 {
+                let (a, b) = (tr[e], tr[(e + 1) % 3]);
+                if orient(&p, a, b, v) < 0.0 {
+                    if let Some(&n) = edge.get(&(b, a)) {
+                        t = n;
+                        continue 'walk;
+                    }
+                }
+            }
+            break;
+        }
+        // The cavity: every triangle whose circumcircle holds the point,
+        // grown from the one that contains it.
+        let mut cavity: Vec<usize> = vec![t];
+        let mut in_cavity: HashSet<usize> = HashSet::from([t]);
+        let mut k = 0;
+        while k < cavity.len() {
+            let tr = tris[cavity[k]];
+            k += 1;
+            for e in 0..3 {
+                let (a, b) = (tr[e], tr[(e + 1) % 3]);
+                if let Some(&n) = edge.get(&(b, a)) {
+                    if !in_cavity.contains(&n) {
+                        let q = tris[n];
+                        if incircle(&p, q[0], q[1], q[2], v) > 0.0 {
+                            in_cavity.insert(n);
+                            cavity.push(n);
+                        }
+                    }
+                }
+            }
+        }
+        let mut rim: Vec<(u32, u32)> = Vec::new();
+        for &c in &cavity {
+            let tr = tris[c];
+            for e in 0..3 {
+                let (a, b) = (tr[e], tr[(e + 1) % 3]);
+                let outside = edge.get(&(b, a)).map_or(true, |n| !in_cavity.contains(n));
+                if outside {
+                    rim.push((a, b));
+                }
+            }
+        }
+        // Every new triangle must be proper, or the cavity was not star-shaped
+        // from the point (round-off on a near-cocircular set).
+        if rim.iter().any(|&(a, b)| orient(&p, a, b, v) <= 0.0) {
+            return Err("degenerate point set".into());
+        }
+        for &c in &cavity {
+            kill(&tris, &mut alive, &mut edge, c);
+        }
+        for (a, b) in rim {
+            last = add(&mut tris, &mut alive, &mut edge, [a, b, v]);
+        }
+    }
+
+    // Recover the loop edges.
+    let key = |a: u32, b: u32| (a.min(b), a.max(b));
+    let mut fixed: HashSet<(u32, u32)> = HashSet::new();
+    let crosses = |p: &[[f64; 2]], a: u32, b: u32, u: u32, w: u32| {
+        a != u && a != w && b != u && b != w && segments_cross(p[a as usize], p[b as usize], p[u as usize], p[w as usize])
+    };
+    for lp in &loops {
+        for i in 0..lp.len() {
+            let u = local_of[&lp[i]];
+            let w = local_of[&lp[(i + 1) % lp.len()]];
+            if u == w {
+                continue;
+            }
+            if fixed.contains(&key(u, w)) {
+                return Err("a loop edge is used twice".into());
+            }
+            if !edge.contains_key(&(u, w)) && !edge.contains_key(&(w, u)) {
+                // A vertex exactly on the segment would split the constraint.
+                let (pu, pw) = (p[u as usize], p[w as usize]);
+                for x in 0..nv as u32 {
+                    if x == u || x == w {
+                        continue;
+                    }
+                    let px = p[x as usize];
+                    if cross2(pu, pw, px) == 0.0
+                        && (px[0] - pu[0]) * (px[0] - pw[0]) + (px[1] - pu[1]) * (px[1] - pw[1]) < 0.0
+                    {
+                        return Err("a loop runs through a vertex".into());
+                    }
+                }
+                let mut queue: std::collections::VecDeque<(u32, u32)> = edge
+                    .keys()
+                    .filter(|&&(a, b)| a < b && crosses(&p, a, b, u, w))
+                    .copied()
+                    .collect();
+                let mut guard = 50 * (queue.len() + 4) * (queue.len() + 4);
+                while let Some((a, b)) = queue.pop_front() {
+                    if guard == 0 {
+                        return Err("loop edge could not be recovered".into());
+                    }
+                    guard -= 1;
+                    if fixed.contains(&key(a, b)) {
+                        return Err("loops cross each other".into());
+                    }
+                    let (Some(&t0), Some(&t1)) = (edge.get(&(a, b)), edge.get(&(b, a))) else {
+                        continue; // already flipped away
+                    };
+                    let c = tris[t0].iter().copied().find(|&x| x != a && x != b).unwrap();
+                    let d = tris[t1].iter().copied().find(|&x| x != a && x != b).unwrap();
+                    // Flippable only if the quad (a, d, b, c) is strictly convex.
+                    if orient(&p, c, a, d) <= 0.0 || orient(&p, d, b, c) <= 0.0 {
+                        queue.push_back((a, b));
+                        continue;
+                    }
+                    kill(&tris, &mut alive, &mut edge, t0);
+                    kill(&tris, &mut alive, &mut edge, t1);
+                    add(&mut tris, &mut alive, &mut edge, [c, a, d]);
+                    add(&mut tris, &mut alive, &mut edge, [d, b, c]);
+                    if crosses(&p, c, d, u, w) {
+                        queue.push_back((c.min(d), c.max(d)));
+                    }
+                }
+                if !edge.contains_key(&(u, w)) && !edge.contains_key(&(w, u)) {
+                    return Err("loop edge could not be recovered".into());
+                }
+            }
+            fixed.insert(key(u, w));
+        }
+    }
+
+    // Inside = an odd number of loop edges crossed on the way in from the
+    // super-triangle. Regions are flooded one at a time, so each is labelled
+    // by its distance (in loop crossings) from the outside.
+    let n_t = tris.len();
+    let mut depth: Vec<i32> = vec![-1; n_t];
+    let mut frontier: Vec<usize> = (0..n_t)
+        .filter(|&i| alive[i] && tris[i].iter().any(|&x| x >= nv as u32))
+        .collect();
+    for &i in &frontier {
+        depth[i] = 0;
+    }
+    let mut level = 0;
+    while !frontier.is_empty() {
+        let mut next: Vec<usize> = Vec::new();
+        let mut stack = frontier.clone();
+        while let Some(t) = stack.pop() {
+            let tr = tris[t];
+            for e in 0..3 {
+                let (a, b) = (tr[e], tr[(e + 1) % 3]);
+                if let Some(&n) = edge.get(&(b, a)) {
+                    if depth[n] >= 0 {
+                        continue;
+                    }
+                    if fixed.contains(&key(a, b)) {
+                        next.push(n);
+                    } else {
+                        depth[n] = level;
+                        stack.push(n);
+                    }
+                }
+            }
+        }
+        level += 1;
+        next.retain(|&n| depth[n] < 0);
+        next.sort_unstable();
+        next.dedup();
+        for &n in &next {
+            depth[n] = level;
+        }
+        frontier = next;
+    }
+
+    let mut out: Vec<[usize; 3]> = Vec::new();
+    for i in 0..n_t {
+        if alive[i] && depth[i] % 2 == 1 && tris[i].iter().all(|&x| x < nv as u32) {
+            let t = tris[i];
+            out.push([verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize]]);
+        }
+    }
+
+    // The triangles must tile exactly the region the loops bound.
+    let region: f64 = area_of(pts, outer).abs() - holes.iter().map(|h| area_of(pts, h).abs()).sum::<f64>();
+    let tiled: f64 = out.iter().map(|t| 0.5 * cross2(pts[t[0]], pts[t[1]], pts[t[2]])).sum();
+    if out.is_empty() || (tiled - region).abs() > 1e-9 * region.abs().max(scale * scale * 1e-12) + 1e-12 * scale * scale {
+        return Err(format!("triangles cover {tiled:.6e}, the region {region:.6e}"));
+    }
+    Ok(out)
+}
+
 /// Ear clipping, with holes bridged into the outer contour first.
 ///
 /// Returns `None` when the outline cannot be triangulated — a self-crossing
 /// boundary, usually from a file the exporter mangled. Reporting that is the
 /// point; a fan triangulation would hide it behind a plausible picture.
 fn triangulate(pts: &[[f64; 2]], outer: &[usize], holes: &[Vec<usize>]) -> Result<Vec<[usize; 3]>, String> {
+    if let Ok(t) = cdt(pts, outer, holes) {
+        return Ok(t);
+    }
     let mut poly: Vec<usize> = outer.to_vec();
     if area_of(pts, &poly) < 0.0 {
         poly.reverse();
@@ -2938,8 +3374,8 @@ fn triangulate(pts: &[[f64; 2]], outer: &[usize], holes: &[Vec<usize>]) -> Resul
         let bx = b.iter().map(|&i| pts[i][0]).fold(f64::NEG_INFINITY, f64::max);
         bx.partial_cmp(&ax).unwrap_or(std::cmp::Ordering::Equal)
     });
-    for h in &hs {
-        poly = bridge_hole(pts, poly, h)
+    for (k, h) in hs.iter().enumerate() {
+        poly = bridge_hole(pts, poly, h, &hs[k + 1..])
             .ok_or_else(|| format!("cannot bridge a hole into the outline ({} holes)", hs.len()))?;
     }
 
@@ -3136,7 +3572,7 @@ fn is_ear(pts: &[[f64; 2]], idx: &[usize], at: usize, a: usize, b: usize, c: usi
 /// So every candidate is *checked*: the bridge segment must cross nothing. The
 /// ray hit is tried first, then vertices in order of how close they lie to the
 /// ray, and the first one that is genuinely visible wins.
-fn bridge_hole(pts: &[[f64; 2]], poly: Vec<usize>, hole: &[usize]) -> Option<Vec<usize>> {
+fn bridge_hole(pts: &[[f64; 2]], poly: Vec<usize>, hole: &[usize], pending: &[Vec<usize>]) -> Option<Vec<usize>> {
     let (hm, _) = hole
         .iter()
         .enumerate()
@@ -3205,6 +3641,15 @@ fn bridge_hole(pts: &[[f64; 2]], poly: Vec<usize>, hole: &[usize]) -> Option<Vec
                 return false;
             }
         }
+        // Holes not bridged yet are part of the outline too: a bridge through
+        // one of them is crossed by that hole's own rim once it joins.
+        for h in pending {
+            for i in 0..h.len() {
+                if segments_cross(m, p, pts[h[i]], pts[h[(i + 1) % h.len()]]) {
+                    return false;
+                }
+            }
+        }
         true
     };
 
@@ -3270,36 +3715,38 @@ fn close_small_holes(faces: &mut Vec<FaceMesh>, lo: [f64; 3], hi: [f64; 3]) -> u
         return 0;
     }
     const Q: f64 = 1e6;
-    let key = |x: f32, y: f32, z: f32| -> (i64, i64, i64) {
+    // Welded per solid: a plate imprinted on the lattice shares the contact
+    // curves with it, and across solids those edges are used four times.
+    type K = (u32, i64, i64, i64);
+    let key = |s: u32, x: f32, y: f32, z: f32| -> K {
         (
+            s,
             (x as f64 * Q).round() as i64,
             (y as f64 * Q).round() as i64,
             (z as f64 * Q).round() as i64,
         )
     };
-    let un = |k: (i64, i64, i64)| [k.0 as f64 / Q, k.1 as f64 / Q, k.2 as f64 / Q];
+    let un = |k: K| [k.1 as f64 / Q, k.2 as f64 / Q, k.3 as f64 / Q];
 
     // Directed edge counts over welded positions.
-    let mut count: HashMap<((i64, i64, i64), (i64, i64, i64)), i32> = HashMap::new();
-    let mut solid_of: HashMap<(i64, i64, i64), u32> = HashMap::new();
+    let mut count: HashMap<(K, K), i32> = HashMap::new();
     for f in faces.iter() {
         for t in f.indices.chunks_exact(3) {
             let k = |i: u32| {
                 let a = i as usize * 3;
-                key(f.positions[a], f.positions[a + 1], f.positions[a + 2])
+                key(f.solid_id, f.positions[a], f.positions[a + 1], f.positions[a + 2])
             };
             let (ka, kb, kc) = (k(t[0]), k(t[1]), k(t[2]));
             for (x, y) in [(ka, kb), (kb, kc), (kc, ka)] {
                 if x == y {
                     continue;
                 }
-                solid_of.insert(x, f.solid_id);
                 *count.entry((x, y)).or_insert(0) += 1;
             }
         }
     }
     // An edge with no partner running the other way is on a boundary.
-    let mut next: HashMap<(i64, i64, i64), (i64, i64, i64)> = HashMap::new();
+    let mut next: HashMap<K, K> = HashMap::new();
     for (&(a, b), &n) in &count {
         let back = count.get(&(b, a)).copied().unwrap_or(0);
         for _ in 0..(n - back).max(0) {
@@ -3314,16 +3761,17 @@ fn close_small_holes(faces: &mut Vec<FaceMesh>, lo: [f64; 3], hi: [f64; 3]) -> u
         ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2) + (hi[2] - lo[2]).powi(2)).sqrt();
     let max_span = (diag * 0.05).max(1e-3);
 
-    let mut done: HashSet<(i64, i64, i64)> = HashSet::new();
+    let mut done: HashSet<K> = HashSet::new();
     let mut capped = 0usize;
     let mut patches: Vec<FaceMesh> = Vec::new();
 
-    let starts: Vec<(i64, i64, i64)> = next.keys().copied().collect();
+    let mut starts: Vec<K> = next.keys().copied().collect();
+    starts.sort_unstable();
     for s in starts {
         if done.contains(&s) {
             continue;
         }
-        let mut ring: Vec<(i64, i64, i64)> = Vec::new();
+        let mut ring: Vec<K> = Vec::new();
         let mut at = s;
         for _ in 0..4096 {
             if !done.insert(at) {
@@ -3394,7 +3842,7 @@ fn close_small_holes(faces: &mut Vec<FaceMesh>, lo: [f64; 3], hi: [f64; 3]) -> u
         }
         patches.push(FaceMesh {
             face_id: 0,
-            solid_id: solid_of.get(&ring[0]).copied().unwrap_or(0),
+            solid_id: ring[0].0,
             positions,
             normals,
             indices,
@@ -3430,7 +3878,9 @@ fn orient_solid(faces: &mut [FaceMesh]) -> usize {
     // Vertices are matched by position: faces are meshed independently, so the
     // two copies of a shared edge are equal numbers in different buffers.
     const Q: f64 = 1e6; // a millionth of a millimetre
-    let mut vid: HashMap<(i64, i64, i64), u32> = HashMap::new();
+    // Keyed per solid: solids that touch (an imprinted plate) share edges, and
+    // each must be closed and turned outwards on its own.
+    let mut vid: HashMap<(u32, i64, i64, i64), u32> = HashMap::new();
     // (face, first triangle, triangle count), so a global triangle number can
     // be turned back into somewhere to write.
     let mut span: Vec<(usize, usize, usize)> = Vec::with_capacity(faces.len());
@@ -3448,6 +3898,7 @@ fn orient_solid(faces: &mut [FaceMesh]) -> usize {
                     f.positions[a + 2] as f64,
                 ];
                 let key = (
+                    f.solid_id,
                     (p[0] * Q).round() as i64,
                     (p[1] * Q).round() as i64,
                     (p[2] * Q).round() as i64,
@@ -3470,11 +3921,16 @@ fn orient_solid(faces: &mut [FaceMesh]) -> usize {
     // a hash map of that many keys costs more memory than the mesh does.
     let mut uses: Vec<(u32, u32, u32, bool)> = Vec::with_capacity(tri.len() * 3);
     for (ti, t) in tri.iter().enumerate() {
+        // A triangle two of whose corners weld into one covers nothing. Its
+        // other two sides are the same edge run both ways, and counting them
+        // gave that edge three or four users: the triangles either side lost
+        // their link, a sliver of the face became a "piece" of its own, and the
+        // sign of an open sliver's volume then turned it inside out.
+        if t[0] == t[1] || t[1] == t[2] || t[2] == t[0] {
+            continue;
+        }
         for e in 0..3 {
             let (a, b) = (t[e], t[(e + 1) % 3]);
-            if a == b {
-                continue;
-            }
             let fwd = a < b;
             uses.push((a.min(b), a.max(b), ti as u32, fwd));
         }
@@ -3509,6 +3965,14 @@ fn orient_solid(faces: &mut [FaceMesh]) -> usize {
     let mut queue: Vec<u32> = Vec::new();
     for root in 0..tri.len() {
         if seen[root] {
+            continue;
+        }
+        // Degenerate triangles (the apex of a spindle torus, where many
+        // parameter points meet in one) are linked to nothing; the sign of a
+        // zero volume would turn them at random.
+        let w = tri[root];
+        if w[0] == w[1] || w[1] == w[2] || w[2] == w[0] {
+            seen[root] = true;
             continue;
         }
         part.clear();
@@ -3647,16 +4111,20 @@ fn segments_cross(p1: [f64; 2], p2: [f64; 2], q1: [f64; 2], q2: [f64; 2]) -> boo
 /// are counted rather than inferred from normals, which on a coarse curved
 /// triangle can point almost anywhere without anything being wrong.
 fn mesh_defects(meshes: &[FaceMesh]) -> (usize, usize) {
-    // Positions are quantised to a micron so that vertices which coincide
-    // geometrically also coincide as keys.
-    let key = |x: f32, y: f32, z: f32| -> (i64, i64, i64) {
+    // Positions are quantised to a millionth of a millimetre, as the repair
+    // passes weld them: the copies of a shared edge are the same numbers, and
+    // a micron grid merged the corners of the fine triangles a 1 µm chord
+    // tolerance produces into false disagreements. Keyed per solid, because
+    // solids that touch (an imprinted plate) share their contact edges.
+    let key = |s: u32, x: f32, y: f32, z: f32| -> (u32, i64, i64, i64) {
         (
-            (x as f64 * 1000.0).round() as i64,
-            (y as f64 * 1000.0).round() as i64,
-            (z as f64 * 1000.0).round() as i64,
+            s,
+            (x as f64 * 1e6).round() as i64,
+            (y as f64 * 1e6).round() as i64,
+            (z as f64 * 1e6).round() as i64,
         )
     };
-    type K = (i64, i64, i64);
+    type K = (u32, i64, i64, i64);
     let mut dir: HashMap<(K, K), i32> = HashMap::new();
     for m in meshes {
         for t in m.indices.chunks_exact(3) {
@@ -3664,7 +4132,7 @@ fn mesh_defects(meshes: &[FaceMesh]) -> (usize, usize) {
                 .iter()
                 .map(|&i| {
                     let o = i as usize * 3;
-                    key(m.positions[o], m.positions[o + 1], m.positions[o + 2])
+                    key(m.solid_id, m.positions[o], m.positions[o + 1], m.positions[o + 2])
                 })
                 .collect();
             // A triangle with two coincident corners covers nothing; counting
@@ -3720,4 +4188,61 @@ pub fn mesh_volume(meshes: &[FaceMesh]) -> f64 {
         }
     }
     v / 6.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A simple (not complex) `B_SPLINE_CURVE_WITH_KNOTS` carries its name as
+    /// the first attribute; the degree is the second. Read the other way the
+    /// curve was dropped and its edge drawn as a chord.
+    #[test]
+    fn simple_bspline_curve_instance_is_read() {
+        let text = "ISO-10303-21;\nDATA;\n\
+            #1 = CARTESIAN_POINT('',(0.,0.,0.));\n\
+            #2 = CARTESIAN_POINT('',(1.,1.,0.));\n\
+            #3 = CARTESIAN_POINT('',(2.,1.,0.));\n\
+            #4 = CARTESIAN_POINT('',(3.,0.,0.));\n\
+            #5 = B_SPLINE_CURVE_WITH_KNOTS('',3,(#1,#2,#3,#4),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.);\n\
+            ENDSEC;\nEND-ISO-10303-21;\n";
+        let doc = Doc::parse(text);
+        let opts = ImportOptions::default();
+        let mut b = Builder::new(&doc, &opts);
+        b.resolve_units();
+        b.resolve_geometry();
+        let c = b.curves.get(&5).expect("curve read");
+        let mid = c.eval(0.5);
+        // Cubic Bézier at t = 1/2: (1.5, 0.75, 0).
+        assert!((mid - Point3::new(1.5, 0.75, 0.0)).length() < 1e-12, "{mid:?}");
+    }
+
+    /// The side face of a filament that a row of others pass through: a long
+    /// strip with eleven windows. Ear clipping with bridges could not finish it.
+    #[test]
+    fn strip_with_a_row_of_windows_is_tiled_exactly() {
+        let mut pts: Vec<[f64; 2]> = Vec::new();
+        let mut outer = Vec::new();
+        for &(u, v) in &[(0.0, 0.0), (0.4, 0.0), (0.864, 0.0), (0.864, 13.87), (0.43, 13.87), (0.0, 13.87)] {
+            outer.push(pts.len());
+            pts.push([u, v]);
+        }
+        let mut holes = Vec::new();
+        for k in 0..11 {
+            let c = [0.43 + 0.003 * (k % 3) as f64, 0.9 + 1.204 * k as f64];
+            let mut h = Vec::new();
+            for j in 0..10 {
+                let a = std::f64::consts::TAU * j as f64 / 10.0;
+                h.push(pts.len());
+                pts.push([c[0] + 0.237 * a.cos(), c[1] + 0.21 * a.sin()]);
+            }
+            holes.push(h);
+        }
+        let tris = triangulate(&pts, &outer, &holes).expect("triangulated");
+        let region = area_of(&pts, &outer).abs() - holes.iter().map(|h| area_of(&pts, h).abs()).sum::<f64>();
+        let tiled: f64 = tris.iter().map(|t| 0.5 * cross2(pts[t[0]], pts[t[1]], pts[t[2]])).sum();
+        assert!(tris.iter().all(|t| cross2(pts[t[0]], pts[t[1]], pts[t[2]]) > 0.0));
+        assert!((tiled - region).abs() < 1e-12 * region, "{tiled} vs {region}");
+        assert_eq!(tris.len(), pts.len() + 2 * holes.len() - 2);
+    }
 }
